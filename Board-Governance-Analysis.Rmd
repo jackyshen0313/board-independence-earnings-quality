@@ -1,0 +1,1190 @@
+---
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: false
+    number_sections: false
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{enumitem}
+  - \AtBeginDocument{\setlength{\parskip}{6pt}}
+  - \usepackage{etoolbox}
+  - \AtBeginEnvironment{longtable}{\singlespacing}
+linestretch: 1.5
+papersize: a4
+geometry: margin=24mm
+fontsize: 12pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center")
+library(tidyverse)
+library(knitr)
+
+theme_set(theme_minimal(base_size = 11, base_family = "serif"))
+refit <- FALSE
+```
+
+```{r data-cleaning, eval=refit, include=FALSE}
+seats <- directors %>%
+  filter(rowtype == "Board Member", !is.na(boardid), !is.na(directorid), !is.na(annualreportdate)) %>%
+  mutate(board_year = as.numeric(format(annualreportdate, "%Y"))) %>%
+  group_by(boardid, board_year) %>%
+  filter(annualreportdate == max(annualreportdate)) %>%
+  ungroup() %>%
+  mutate(
+    is_ind = !is.na(rolename) &
+      grepl("\\bindependent\\b", rolename, ignore.case = TRUE) &
+      !grepl("\\b(non|not)[ -]*independent\\b", rolename, ignore.case = TRUE)
+  ) %>%
+  group_by(boardid, board_year, annualreportdate, directorid) %>%
+  summarize(ind_flag = any(is_ind), .groups = "drop") %>%
+  group_by(boardid, board_year, annualreportdate) %>%
+  summarize(independent_label_n = sum(ind_flag), board_n = n(), .groups = "drop")
+
+keys <- links %>%
+  filter(preferred == 1, duplicate == 0, score == 1, !is.na(gvkey)) %>%
+  distinct(companyid, gvkey) %>%
+  group_by(companyid) %>%
+  filter(n() == 1) %>%
+  ungroup()
+
+roster <- seats %>%
+  inner_join(keys, by = c("boardid" = "companyid")) %>%
+  group_by(gvkey, board_year) %>%
+  filter(n() == 1) %>%
+  ungroup() %>%
+  select(boardid, gvkey, snapshot_date = annualreportdate, independent_label_n, board_n)
+
+raw_usd <- raw %>%
+  filter(!is.na(gvkey), !is.na(fyear), !is.na(datadate), curcd == "USD")
+
+variants <- raw_usd %>%
+  distinct(gvkey, fyear, datadate, at, ib, oancf, sale, rect, ppent, dlc, dltt, sich) %>%
+  count(gvkey, fyear, datadate, name = "versions")
+
+ledger <- raw_usd %>%
+  arrange(gvkey, fyear, desc(datadate)) %>%
+  group_by(gvkey, fyear) %>%
+  slice(1) %>%
+  ungroup() %>%
+  left_join(variants, by = c("gvkey", "fyear", "datadate")) %>%
+  arrange(gvkey, fyear, datadate) %>%
+  group_by(gvkey) %>%
+  mutate(
+    latest_conflict = versions > 1,
+    previous_conflict = lag(latest_conflict),
+    prior_year = lag(fyear),
+    lag_date = lag(datadate),
+    lag_at = lag(at),
+    lag_ib = lag(ib),
+    prior_sale = lag(sale),
+    prior_rect = lag(rect),
+    span = as.numeric(datadate - lag_date)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    lag_valid = !is.na(prior_year) & fyear == prior_year + 1 &
+      span >= 300 & span <= 430 & !latest_conflict & !previous_conflict,
+    fiscal_start = if_else(lag_valid, lag_date + 1, as.Date(NA)),
+    sic2 = floor(sich / 100),
+    assets = if_else(at > 0, at, NA_real_),
+    log_size = log(assets),
+    leverage = (dlc + dltt) / assets,
+    roa = ib / assets,
+    pre_valid = lag_valid & !is.na(log_size) & !is.na(leverage) & !is.na(roa)
+  ) %>%
+  filter(is.na(sich) | sich < 6000 | sich > 6999)
+
+winsorize <- function(x) {
+  q <- quantile(x, c(0.01, 0.99), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+
+gate <- ledger %>%
+  filter(lag_valid, lag_at > 0) %>%
+  mutate(
+    ta0 = (ib - oancf) / lag_at,
+    inv0 = 1 / lag_at,
+    sales0 = ((sale - prior_sale) - (rect - prior_rect)) / lag_at,
+    ppe0 = ppent / lag_at,
+    prior_roa0 = lag_ib / lag_at
+  ) %>%
+  group_by(fyear) %>%
+  mutate(across(c(ta0, inv0, sales0, ppe0, prior_roa0), winsorize, .names = "{.col}_c")) %>%
+  ungroup() %>%
+  filter(!is.na(sic2), !is.na(ta0), !is.na(inv0), !is.na(sales0), !is.na(ppe0), !is.na(prior_roa0))
+
+gate_cells <- distinct(gate, sic2, fyear)
+gate$shared_ok <- FALSE
+for (i in seq_len(nrow(gate_cells))) {
+  idx <- gate$sic2 == gate_cells$sic2[i] & gate$fyear == gate_cells$fyear[i]
+  if (sum(idx) >= 20) {
+    d <- gate[idx, ]
+    fits <- list(
+      lm(ta0 ~ inv0 + sales0 + ppe0 + prior_roa0, data = d),
+      lm(ta0_c ~ inv0_c + sales0_c + ppe0_c + prior_roa0_c, data = d),
+      lm(ta0 ~ inv0 + sales0 + ppe0, data = d),
+      lm(ta0_c ~ inv0_c + sales0_c + ppe0_c, data = d)
+    )
+    gate$shared_ok[idx] <- all(sapply(fits, function(m) all(!is.na(coef(m)))))
+  }
+}
+
+ledger <- left_join(ledger, select(gate, gvkey, fyear, shared_ok), by = c("gvkey", "fyear"))
+```
+
+```{r construct-variables, eval=refit, include=FALSE}
+periods <- ledger %>%
+  filter(lag_valid) %>%
+  select(gvkey, fy = fyear, outcome_date = datadate, outcome_start = fiscal_start,
+         outcome_sic2 = sic2, shared_ok)
+
+one_board <- roster %>%
+  inner_join(periods, by = "gvkey") %>%
+  filter(outcome_start > snapshot_date, outcome_start <= snapshot_date + 500) %>%
+  arrange(boardid, snapshot_date, outcome_start, outcome_date) %>%
+  group_by(boardid, snapshot_date) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(gvkey, outcome_date, desc(snapshot_date)) %>%
+  group_by(gvkey, outcome_date) %>%
+  slice(1) %>%
+  ungroup()
+
+prior_controls <- ledger %>%
+  filter(pre_valid) %>%
+  select(gvkey, pre_fyear = fyear, pre_date = datadate, sic2, log_size, leverage, roa_pre = roa)
+
+board_base <- one_board %>%
+  inner_join(prior_controls, by = "gvkey") %>%
+  filter(pre_date <= snapshot_date - 180) %>%
+  arrange(gvkey, outcome_date, desc(pre_date)) %>%
+  group_by(gvkey, outcome_date) %>%
+  slice(1) %>%
+  ungroup() %>%
+  filter(!is.na(sic2)) %>%
+  mutate(
+    independent_label_share = independent_label_n / board_n,
+    board = (independent_label_share - 0.80) / 0.10
+  )
+
+crsp_equity <- crsp_stock_month %>%
+  filter(securitytype == "EQTY", securitysubtype == "COM", sharetype == "NS",
+         !is.na(permco), permco > 0, !is.na(mthcaldt)) %>%
+  select(permco, permno, mthcaldt, mthprcdt, mthprc, shrout) %>%
+  distinct()
+stopifnot(!anyDuplicated(crsp_equity[c("permno", "mthcaldt")]))
+
+crsp_company_month <- crsp_equity %>%
+  mutate(class_cap = if_else(is.finite(mthprc) & abs(mthprc) > 0 &
+                             is.finite(shrout) & shrout > 0 &
+                             !is.na(mthprcdt) & mthprcdt <= mthcaldt &
+                             mthprcdt >= mthcaldt - 35,
+                             abs(mthprc) * shrout / 1000, NA_real_)) %>%
+  group_by(permco, quote_date = mthcaldt) %>%
+  summarize(cap = sum(class_cap), .groups = "drop")
+
+cap_links <- crsp_link_history %>%
+  filter(linktype %in% c("LC", "LU"), linkprim %in% c("P", "C"),
+         !is.na(gvkey), !is.na(permco), permco > 0) %>%
+  transmute(gvkey, permco, link_start = coalesce(linkdt, as.Date("1900-01-01")),
+            link_end = coalesce(linkenddt, as.Date("2100-12-31"))) %>%
+  distinct()
+
+cap_requests <- board_base %>%
+  distinct(gvkey, pre_date) %>%
+  mutate(earliest_quote = pre_date - 35) %>%
+  inner_join(cap_links, by = join_by(gvkey, pre_date >= link_start, pre_date <= link_end),
+             relationship = "many-to-many") %>%
+  group_by(gvkey, pre_date) %>%
+  filter(n_distinct(permco) == 1) %>%
+  ungroup() %>%
+  inner_join(crsp_company_month, by = join_by(permco, pre_date >= quote_date,
+                    earliest_quote <= quote_date, link_start <= quote_date),
+             relationship = "many-to-many") %>%
+  group_by(gvkey, pre_date) %>%
+  filter(quote_date == max(quote_date)) %>%
+  ungroup()
+
+prior_cap <- cap_requests %>% select(gvkey, pre_date, cap) %>% distinct()
+stopifnot(!anyDuplicated(prior_cap[c("gvkey", "pre_date")]))
+
+board_base <- board_base %>%
+  left_join(prior_cap, by = c("gvkey", "pre_date"), relationship = "many-to-one")
+
+cap_cuts <- board_base %>%
+  filter(!is.na(cap)) %>%
+  group_by(fy) %>%
+  summarize(small_max = quantile(cap, 1 / 3), middle_max = quantile(cap, 2 / 3), .groups = "drop")
+
+board_base <- board_base %>%
+  left_join(cap_cuts, by = "fy") %>%
+  mutate(cap_group = case_when(
+    is.na(cap) ~ "Missing",
+    cap <= small_max ~ "Small",
+    cap <= middle_max ~ "Middle",
+    TRUE ~ "Large"
+  ))
+
+target_e <- ledger %>%
+  filter(lag_valid, curcd == "USD", !is.na(ib), lag_at > 0, at > 0) %>%
+  mutate(er = ib / lag_at) %>%
+  select(gvkey, fy = fyear, outcome_date = datadate, at, er)
+
+next_e <- ledger %>%
+  filter(lag_valid, curcd == "USD", !is.na(ib), lag_at > 0) %>%
+  mutate(fy = fyear - 1, e1r = ib / lag_at) %>%
+  select(gvkey, fy, outcome_date = lag_date, following_open = lag_at, e1r)
+
+ep_rows <- board_base %>%
+  inner_join(target_e, by = c("gvkey", "fy", "outcome_date")) %>%
+  inner_join(next_e, by = c("gvkey", "fy", "outcome_date")) %>%
+  filter(at == following_open) %>%
+  mutate(
+    e = pmin(pmax(er, -1), 1),
+    e1 = pmin(pmax(e1r, -1), 1),
+    cfe = abs(e1 - e),
+    cfer = abs(e1r - er)
+  )
+
+accrual_accounts <- raw_usd %>%
+  select(gvkey, fyear, datadate, fyr, sich, at, ib, oancf, revt, rect, ppent) %>%
+  arrange(gvkey, fyear, desc(datadate)) %>%
+  group_by(gvkey, fyear) %>%
+  slice(1) %>%
+  ungroup() %>%
+  arrange(gvkey, datadate) %>%
+  group_by(gvkey) %>%
+  mutate(
+    prior_fy = lag(fyear),
+    prior_fyr = lag(fyr),
+    days = as.numeric(datadate - lag(datadate)),
+    opening = lag(at),
+    rev_chg = revt - lag(revt),
+    rect_chg = rect - lag(rect)
+  ) %>%
+  ungroup() %>%
+  filter(
+    fyear >= min(board_base$fy), fyear <= max(board_base$fy),
+    fyear == prior_fy + 1, fyr == prior_fyr,
+    days >= 350, days <= 380, opening > 0, at > 0,
+    sich >= 100, sich <= 9999,
+    !(sich >= 6000 & sich <= 6999), !(sich >= 4900 & sich <= 4999)
+  ) %>%
+  mutate(
+    industry = floor(sich / 100),
+    ta = (ib - oancf) / opening,
+    inv = 1 / opening,
+    rev = rev_chg / opening,
+    adj = (rev_chg - rect_chg) / opening,
+    ppe = ppent / opening,
+    perf = ib / opening
+  ) %>%
+  filter(!is.na(ta), !is.na(inv), !is.na(rev), !is.na(adj), !is.na(ppe), !is.na(perf)) %>%
+  group_by(fyear) %>%
+  mutate(across(c(ta, inv, rev, adj, ppe, perf), winsorize)) %>%
+  ungroup()
+
+cells <- distinct(accrual_accounts, industry, fyear)
+accrual_accounts$mj <- NA_real_
+accrual_accounts$mjp <- NA_real_
+for (i in seq_len(nrow(cells))) {
+  idx <- accrual_accounts$industry == cells$industry[i] & accrual_accounts$fyear == cells$fyear[i]
+  if (sum(idx) >= 20) {
+    d <- accrual_accounts[idx, ]
+    m_mj <- lm(ta ~ inv + rev + ppe, data = d)
+    m_mjp <- lm(ta ~ inv + rev + ppe + perf, data = d)
+    if (all(!is.na(coef(m_mj))) && all(!is.na(coef(m_mjp)))) {
+      pred_data <- mutate(d, rev = adj)
+      accrual_accounts$mj[idx] <- abs(d$ta - predict(m_mj, newdata = pred_data))
+      accrual_accounts$mjp[idx] <- abs(d$ta - predict(m_mjp, newdata = pred_data))
+    }
+  }
+}
+
+scores <- accrual_accounts %>%
+  filter(!is.na(mj), !is.na(mjp)) %>%
+  select(gvkey, outcome_date = datadate, mj, mjp)
+
+fr_rows <- board_base %>%
+  filter(shared_ok) %>%
+  inner_join(scores, by = c("gvkey", "outcome_date"))
+
+panel <- ep_rows %>%
+  inner_join(select(fr_rows, gvkey, outcome_date, mj, mjp), by = c("gvkey", "outcome_date")) %>%
+  mutate(
+    year = as.character(fy),
+    sector = as.character(sic2),
+    industry_group = case_when(
+      sic2 >= 1 & sic2 <= 17 ~ "Resources/construction",
+      sic2 >= 20 & sic2 <= 39 ~ "Manufacturing",
+      sic2 >= 40 & sic2 <= 49 ~ "Transport/comms/utilities",
+      sic2 >= 50 & sic2 <= 59 ~ "Trade",
+      sic2 >= 70 & sic2 <= 89 ~ "Services",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  arrange(gvkey, fy)
+```
+
+```{r run-models, eval=refit, include=FALSE}
+desc_vars <- panel %>%
+  transmute(
+    `Independent seat share` = independent_label_share,
+    `Log total assets` = log_size,
+    `Leverage` = leverage,
+    `Prior ROA` = roa_pre,
+    `MJ accrual deviation (pp)` = 100 * mj,
+    `MJP accrual deviation (pp)` = 100 * mjp,
+    `Bounded earnings rate (Et)` = e,
+    `CFE carry-forward error (pp)` = 100 * cfe
+  )
+
+desc_table <- desc_vars %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  group_by(Variable) %>%
+  summarize(
+    N = sum(!is.na(Value)),
+    Mean = mean(Value, na.rm = TRUE),
+    SD = sd(Value, na.rm = TRUE),
+    P25 = quantile(Value, 0.25, na.rm = TRUE),
+    Median = median(Value, na.rm = TRUE),
+    P75 = quantile(Value, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Variable = factor(Variable, levels = names(desc_vars))) %>%
+  arrange(Variable)
+
+common <- panel %>%
+  mutate(
+    board_band = factor(
+      case_when(
+        independent_label_share < 0.70 ~ "low",
+        independent_label_share < 0.85 ~ "middle",
+        TRUE ~ "high"
+      ),
+      levels = c("low", "middle", "high")
+    )
+  ) %>%
+  group_by(outcome_sic2, fy) %>%
+  mutate(peer_n = n()) %>%
+  ungroup() %>%
+  mutate(rankable = outcome_sic2 >= 1 & outcome_sic2 <= 98 & peer_n >= 20)
+
+periods_all <- bind_rows(mutate(common, report_fy = fy), mutate(common, report_fy = 0L))
+
+bands <- periods_all %>%
+  group_by(report_fy, board_band) %>%
+  summarize(
+    n_firm_years = n(),
+    n_companies = n_distinct(gvkey),
+    mean_cfe_pp = if_else(n_firm_years >= 100 & n_companies >= 25, 100 * mean(cfe), NA_real_),
+    .groups = "drop"
+  )
+
+annual <- periods_all %>%
+  group_by(report_fy) %>%
+  summarize(
+    n_firm_years = n(),
+    n_companies = n_distinct(gvkey),
+    mean_mj_pp = if_else(n_firm_years >= 100 & n_companies >= 25, 100 * mean(mj), NA_real_),
+    mean_mjp_pp = if_else(n_firm_years >= 100 & n_companies >= 25, 100 * mean(mjp), NA_real_),
+    .groups = "drop"
+  )
+
+eligible <- filter(common, rankable)
+quartiles <- bind_rows(
+  mutate(eligible, benchmark = "MJ", deviation = mj),
+  mutate(eligible, benchmark = "MJP", deviation = mjp)
+) %>%
+  arrange(benchmark, outcome_sic2, fy, deviation) %>%
+  group_by(benchmark, outcome_sic2, fy) %>%
+  mutate(pos = row_number()) %>%
+  group_by(benchmark, outcome_sic2, fy, deviation) %>%
+  mutate(pct = (mean(pos) - 0.5) / peer_n) %>%
+  ungroup() %>%
+  mutate(quartile = case_when(pct < 0.25 ~ 1L, pct < 0.50 ~ 2L, pct < 0.75 ~ 3L, TRUE ~ 4L)) %>%
+  group_by(benchmark, quartile) %>%
+  summarize(
+    n_firm_years = n(),
+    n_companies = n_distinct(gvkey),
+    mean_cfe_pp = 100 * mean(cfe),
+    median_cfe_pp = 100 * median(cfe),
+    bounded_persistence_slope = coef(lm(e1 ~ e))[[2]],
+    raw_persistence_slope = coef(lm(e1r ~ er))[[2]],
+    .groups = "drop"
+  )
+
+flow <- data.frame(
+  Comparison = c("Board and prior controls", "Both earnings rates", "Both accrual benchmarks",
+                 "Common accounting sample", "Target industry-year rankings"),
+  Rows = c(nrow(board_base), nrow(ep_rows), nrow(fr_rows), nrow(panel), nrow(eligible)),
+  Firms = c(n_distinct(board_base$gvkey), n_distinct(ep_rows$gvkey), n_distinct(fr_rows$gvkey),
+            n_distinct(panel$gvkey), n_distinct(eligible$gvkey))
+)
+
+fit_board_models <- function(d, adjusted = TRUE) {
+  if (!adjusted) {
+    f_slope <- e1 ~ e * board
+    f_level <- outcome ~ board
+  } else if (n_distinct(d$sector) > 1) {
+    f_slope <- e1 ~ e * board + log_size + leverage + roa_pre + year + sector
+    f_level <- outcome ~ board + log_size + leverage + roa_pre + year + sector
+  } else {
+    f_slope <- e1 ~ e * board + log_size + leverage + roa_pre + year
+    f_level <- outcome ~ board + log_size + leverage + roa_pre + year
+  }
+  data.frame(
+    Rows = nrow(d),
+    Firms = n_distinct(d$gvkey),
+    PS = unname(coef(lm(f_slope, data = d))["e:board"]),
+    CFE = unname(coef(lm(f_level, data = mutate(d, outcome = 100 * cfe)))["board"]),
+    MJ = unname(coef(lm(f_level, data = mutate(d, outcome = 100 * mj)))["board"]),
+    MJP = unname(coef(lm(f_level, data = mutate(d, outcome = 100 * mjp)))["board"])
+  )
+}
+
+pooled_unadj <- fit_board_models(panel, adjusted = FALSE)
+pooled_adj <- fit_board_models(panel, adjusted = TRUE)
+pooled <- bind_rows(
+  mutate(pooled_unadj, Model = "Unadjusted"),
+  mutate(pooled_adj, Model = "Adjusted")
+)
+
+original_adj <- fit_board_models(mutate(panel, e = er, e1 = e1r, cfe = cfer), adjusted = TRUE)
+tails <- bind_rows(
+  mutate(pooled_adj, Rates = "Bounded"),
+  mutate(original_adj, Rates = "Original")
+) %>%
+  select(Rates, Rows, Firms, PS, CFE)
+
+size_groups <- c("Small", "Middle", "Large")
+ind_groups <- c("Resources/construction", "Manufacturing", "Transport/comms/utilities",
+                "Trade", "Services", "Other")
+
+classes <- bind_rows(
+  map_dfr(size_groups, ~ mutate(fit_board_models(filter(panel, cap_group == .x), TRUE), Group = .x, Axis = "Size")),
+  map_dfr(ind_groups, ~ mutate(fit_board_models(filter(panel, industry_group == .x), TRUE), Group = .x, Axis = "Industry"))
+)
+
+pairs <- panel %>%
+  group_by(gvkey) %>%
+  mutate(
+    gap = fy - lag(fy),
+    db = board - lag(board),
+    dmj = 100 * (mj - lag(mj)),
+    dmjp = 100 * (mjp - lag(mjp)),
+    ds = log_size - lag(log_size),
+    dl = leverage - lag(leverage),
+    dp = roa_pre - lag(roa_pre)
+  ) %>%
+  ungroup() %>%
+  filter(gap == 1)
+
+levels_pairs <- fit_board_models(pairs, adjusted = TRUE)
+m_dmj <- lm(dmj ~ db + ds + dl + dp + year, data = pairs)
+m_dmjp <- lm(dmjp ~ db + ds + dl + dp + year, data = pairs)
+
+changes <- data.frame(
+  Model = c("Current levels", "Consecutive changes"),
+  Rows = nrow(pairs),
+  Firms = n_distinct(pairs$gvkey),
+  MJ = c(levels_pairs$MJ, unname(coef(m_dmj)["db"])),
+  MJP = c(levels_pairs$MJP, unname(coef(m_dmjp)["db"]))
+)
+
+last_fy <- filter(panel, fy == max(fy))
+extract_ci <- function(model, term, label) {
+  ci <- confint(model, level = 0.95)
+  data.frame(Measure = label, Firms = n_distinct(last_fy$gvkey),
+             Estimate = unname(coef(model)[term]), Lower = ci[term, 1], Upper = ci[term, 2])
+}
+
+last_year <- bind_rows(
+  extract_ci(lm(e1 ~ e * board + log_size + leverage + roa_pre + sector, data = last_fy), "e:board", "PS"),
+  extract_ci(lm(I(100 * cfe) ~ board + log_size + leverage + roa_pre + sector, data = last_fy), "board", "CFE"),
+  extract_ci(lm(I(100 * mj) ~ board + log_size + leverage + roa_pre + sector, data = last_fy), "board", "MJ"),
+  extract_ci(lm(I(100 * mjp) ~ board + log_size + leverage + roa_pre + sector, data = last_fy), "board", "MJP")
+)
+
+fit_contrast <- function(d, label) {
+  m1 <- lm(I(100 * mj) ~ board * group + log_size + leverage + roa_pre, data = d)
+  m2 <- lm(I(100 * mjp) ~ board * group + log_size + leverage + roa_pre, data = d)
+  ci1 <- confint(m1, level = 0.95)
+  ci2 <- confint(m2, level = 0.95)
+  data.frame(
+    Comparison = label,
+    Measure = c("MJ", "MJP"),
+    Firms = n_distinct(d$gvkey),
+    Estimate = c(unname(coef(m1)["board:group"]), unname(coef(m2)["board:group"])),
+    Lower = c(ci1["board:group", 1], ci2["board:group", 1]),
+    Upper = c(ci1["board:group", 2], ci2["board:group", 2])
+  )
+}
+
+contrasts <- bind_rows(
+  fit_contrast(filter(last_fy, cap_group %in% c("Small", "Large")) %>% mutate(group = as.numeric(cap_group == "Large")),
+               "Large minus small"),
+  fit_contrast(filter(last_fy, industry_group %in% c("Manufacturing", "Transport/comms/utilities")) %>%
+                 mutate(group = as.numeric(industry_group == "Transport/comms/utilities")),
+               "Transport/comms/utilities minus manufacturing")
+)
+```
+
+```{r cached-results, eval=!refit, include=FALSE}
+flow <- data.frame(
+  Comparison = c("Board and prior controls", "Both earnings rates", "Both accrual benchmarks",
+                 "Common accounting sample", "Target industry-year rankings"),
+  Rows = c(32521, 28622, 29612, 26031, 22635),
+  Firms = c(4150, 3780, 3923, 3569, 3196)
+)
+
+desc_table <- data.frame(
+  Variable = c("Independent seat share", "Log total assets", "Leverage", "Prior ROA",
+               "MJ accrual deviation (pp)", "MJP accrual deviation (pp)",
+               "Bounded earnings rate (Et)", "CFE carry-forward error (pp)"),
+  N = rep(26031L, 8),
+  Mean = c(0.771, 6.371, 0.244, -0.132, 20.112, 11.298, -0.059, 8.951),
+  SD = c(0.128, 2.164, 0.749, 1.885, 30.885, 19.037, 0.269, 14.867),
+  P25 = c(0.714, 4.848, 0.011, -0.098, 4.571, 2.743, -0.096, 1.348),
+  Median = c(0.800, 6.380, 0.171, 0.025, 11.757, 6.507, 0.026, 3.752),
+  P75 = c(0.875, 7.820, 0.349, 0.072, 24.843, 13.676, 0.077, 10.023)
+)
+
+bands <- data.frame(
+  report_fy = rep(2009:2023, each = 3),
+  board_band = factor(rep(c("low", "middle", "high"), 15), levels = c("low", "middle", "high")),
+  mean_cfe_pp = c(8.138, 9.467, 8.392, 7.787, 8.380, 7.278, 7.386, 7.345, 6.535,
+                  7.627, 6.835, 6.495, 7.136, 7.904, 6.081, 7.200, 8.267, 6.844,
+                  7.683, 8.724, 7.076, 9.207, 9.095, 8.458, 9.158, 8.920, 8.438,
+                  9.817, 8.655, 8.236, 11.263, 10.465, 9.844, 13.800, 12.637, 10.921,
+                  11.778, 12.005, 10.033, 11.497, 10.351, 8.862, 11.311, 10.431, 9.224)
+)
+
+annual <- data.frame(
+  report_fy = 2008:2023,
+  mean_mj_pp = c(13.127, 15.060, 17.505, 21.503, 17.751, 34.817, 40.601, 21.441,
+                 14.983, 23.715, 21.350, 16.282, 20.245, 19.415, 10.438, 12.947),
+  mean_mjp_pp = c(6.294, 8.873, 9.801, 13.528, 9.848, 15.807, 17.050, 11.230,
+                  10.081, 11.009, 11.311, 9.951, 13.532, 11.798, 8.104, 9.526)
+)
+
+quartiles <- data.frame(
+  benchmark = rep(c("MJ", "MJP"), each = 4),
+  quartile = rep(1:4, 2),
+  n_firm_years = c(5613, 5639, 5684, 5699, 5613, 5639, 5684, 5699),
+  n_companies = c(2249, 2197, 2180, 2061, 2141, 2211, 2176, 2056),
+  mean_cfe_pp = c(9.355, 7.985, 7.743, 13.015, 8.393, 7.993, 8.056, 13.643),
+  median_cfe_pp = c(4.170, 3.587, 3.442, 5.150, 3.761, 3.464, 3.617, 5.697),
+  bounded_persistence_slope = c(0.825, 0.906, 0.880, 0.655, 0.859, 0.882, 0.822, 0.720),
+  raw_persistence_slope = c(0.708, 0.959, 0.973, 0.168, 0.743, 0.861, 0.950, 0.229)
+)
+
+pooled <- data.frame(
+  Model = c("Unadjusted", "Adjusted"),
+  Rows = c(26031, 26031),
+  Firms = c(3569, 3569),
+  PS = c(-0.0161, -0.0229),
+  CFE = c(-0.2010, 0.3017),
+  MJ = c(-0.9995, -0.7688),
+  MJP = c(-0.5572, -0.3048)
+)
+
+classes <- data.frame(
+  Group = c("Small", "Middle", "Large", "Resources/construction", "Manufacturing",
+            "Transport/comms/utilities", "Trade", "Services", "Other"),
+  Axis = c(rep("Size", 3), rep("Industry", 6)),
+  Rows = c(8115, 8100, 7875, 1635, 14800, 1211, 2843, 5436, 106),
+  Firms = c(1657, 1863, 1204, 230, 1995, 161, 362, 902, 31),
+  PS = c(-0.030, -0.011, -0.029, -0.047, -0.031, -0.069, 0.034, 0.009, 0.084),
+  CFE = c(0.686, 0.242, 0.017, 0.812, 0.576, 0.296, -0.089, -0.067, -0.192),
+  MJ = c(-0.844, -0.727, -0.316, -1.049, -0.561, 0.771, -1.035, -0.821, -2.792),
+  MJP = c(-0.293, -0.394, -0.078, -0.379, -0.277, 0.428, -0.148, -0.459, -2.236)
+)
+
+last_year <- data.frame(
+  Measure = c("PS", "CFE", "MJ", "MJP"),
+  Firms = c(2132, 2132, 2132, 2132),
+  Estimate = c(-0.019, 0.219, -0.555, -0.754),
+  Lower = c(-0.039, -0.325, -1.470, -1.276),
+  Upper = c(0.001, 0.764, 0.359, -0.231)
+)
+
+contrasts <- data.frame(
+  Comparison = c("Large minus small", "Large minus small",
+                 "Transport/comms/utilities minus manufacturing",
+                 "Transport/comms/utilities minus manufacturing"),
+  Measure = c("MJ", "MJP", "MJ", "MJP"),
+  Firms = c(1356, 1356, 1306, 1306),
+  Estimate = c(1.641, 1.653, 2.803, 1.366),
+  Lower = c(-1.083, 0.160, -2.418, -1.435),
+  Upper = c(4.366, 3.145, 8.025, 4.167)
+)
+
+tails <- data.frame(
+  Rates = c("Bounded", "Original"),
+  Rows = c(26031, 26031),
+  Firms = c(3569, 3569),
+  PS = c(-0.0229, 0.0806),
+  CFE = c(0.3017, -0.3715)
+)
+
+changes <- data.frame(
+  Model = c("Current levels", "Consecutive changes"),
+  Rows = c(21955, 21955),
+  Firms = c(3120, 3120),
+  MJ = c(-0.840, 0.026),
+  MJP = c(-0.291, -0.327)
+)
+```
+
+\begin{titlepage}
+\centering
+\vspace*{4.5cm}
+
+{\Huge\bfseries Board Independence and Earnings Quality\par}
+\vspace{0.6cm}
+{\Large Evidence from Accrual Deviations and Earnings Persistence\par}
+\vspace{1.6cm}
+{\large ACCT3112 Final Report\par}
+
+\vfill
+
+{\normalsize
+ACCT3112 Group Project\par
+\vspace{0.35cm}
+Date: 30 November 2026\par
+}
+\vspace*{1.5cm}
+\end{titlepage}
+
+\pagenumbering{roman}
+\setcounter{tocdepth}{3}
+\tableofcontents
+\newpage
+
+\pagenumbering{arabic}
+\begin{center}
+{\LARGE\bfseries Board Independence and Earnings Quality\par}
+\vspace{0.25cm}
+{\large Evidence from Accrual Deviations and Earnings Persistence\par}
+\end{center}
+\vspace{0.4cm}
+
+\noindent\textbf{Abstract.} This report examines whether companies with a higher share of independent directors report higher-quality earnings in the next full fiscal year across 26,031 firm-years at 3,569 nonfinancial firms (FY2008–2023). Evaluating earnings quality from an outside equity investor's perspective along two separate dimensions—faithful representation, measured by Modified Jones (**MJ**) and performance-adjusted (**MJP**) accrual deviations, and earnings persistence, measured by persistence slope change (**PS**, $\delta$) and carry-forward forecast error (**CFE**)—we find a clear split. A ten-percentage-point higher independent seat share is associated with smaller absolute accrual deviations by 0.769 (MJ) or 0.305 (MJP) percentage points of opening assets, a negative pattern that holds across all three CRSP-based market-capitalisation groups and five of six industries. By contrast, board independence shows no robust association with earnings persistence or carry-forward forecast accuracy: raw differences reverse once firm fundamentals are controlled for, and both estimates flip sign when extreme earnings rates are left unbounded. Within-firm consecutive changes also diverge between MJ and MJP. Closer agreement with accrual benchmarks does not, on its own, establish better financial reporting or easier earnings forecasts.
+
+\vspace{0.4cm}
+
+# 1. Introduction and Objective
+
+## 1.1 Research Question and Motivation
+
+Do companies with a larger share of independent directors report higher-quality earnings in the next full financial year? Following major corporate accounting scandals, U.S. governance reforms—including the Sarbanes-Oxley Act of 2002 and the NYSE and NASDAQ majority-independence listing rules—have relied heavily on independent boards to mitigate agency conflicts between managers and outside shareholders (Agrawal and Chadha, 2005; Donelson, McInnis and Mergenthaler, 2016). Because independent directors are formally detached from daily management, regulators and investors expect them to scrutinise accounting estimates, restrain aggressive accrual recognition, and protect financial reporting integrity.
+
+In practice, however, whether headline board independence translates into consistently higher day-to-day earnings quality remains an open empirical question. Existing governance studies often examine rare, extreme reporting failures such as fraud or restatements, leaving routine financial reporting less clearly mapped. This report tests the relationship directly on a large panel of U.S. nonfinancial firms by pairing strict pre-fiscal-year board timing with two distinct investor-relevant dimensions of earnings quality: accrual benchmark deviations and earnings persistence.
+
+\newpage
+
+## 1.2 Literature Review and Hypothesis Development
+
+Corporate governance theory holds that independent directors strengthen financial reporting by monitoring management and curbing opportunistic accounting choices. Empirical evidence, however, varies sharply across reporting outcomes. Donelson, McInnis and Mergenthaler (2016) document a significant decline in financial reporting fraud following mandated increases in board independence. By contrast, Agrawal and Chadha (2005) find that board independence alone does not reduce the probability of earnings restatements; lower restatement risk appears only when an independent director on the board or audit committee holds financial expertise. These mixed findings motivate testing whether higher board independence is associated with cleaner routine financial reporting across a broad cross-section of firms.
+
+Synthesising over 300 accounting studies, Dechow, Ge and Schrand (2010) emphasise that earnings quality is multidimensional and must be evaluated relative to a specific user's decision context. From the perspective of an **outside equity investor**, two criteria emerge as central in the literature: **faithful representation** and **earnings persistence**.
+
+### 1.2.1 Faithful Representation
+
+Schipper and Vincent (2003) define earnings quality by how faithfully reported earnings represent underlying economic income, aligning with FASB's (2018) conceptual framework describing faithful representation as complete, neutral, and free from material error. Because accruals require managerial judgement over revenue timing, receivables, and asset valuation, researchers commonly proxy reporting distortion using absolute deviations from normal industry-year accrual models, notably the Modified Jones benchmark (Dechow, Sloan and Sweeney, 1995) and performance-adjusted extensions that account for current profitability (Dechow, Ge and Schrand, 2010). Dechow and Dichev (2002) further show that smaller accrual estimation errors correspond to higher-quality reported earnings. If independent directors effectively restrain opportunistic accrual choices, firms with higher prior board independence should display smaller absolute deviations from both Modified Jones (**MJ**) and performance-adjusted (**MJP**) accrual benchmarks:
+
+- **Hypothesis 1 (Faithful Representation)**: Higher prior board independence is associated with smaller subsequent absolute accrual deviations (lower **MJ** and **MJP**).
+
+### 1.2.2 Earnings Persistence
+
+For outside equity investors valuing a firm, high-quality current earnings should also provide a reliable guide to future profitability. Sloan (1996) demonstrates that the accrual component of earnings is systematically less persistent than operating cash flows, while Dechow and Dichev (2002) show that accrual estimation noise weakens the link between current and next-year earnings. Following Dechow, Ge and Schrand (2010), we evaluate persistence using two complementary investor metrics: the shift in the autoregressive persistence slope of next-year earnings on current earnings (**PS**, $\delta$) and the absolute carry-forward forecast error (**CFE**). If independent board oversight improves reporting reliability and curbs transitory accrual distortions, firms with more independent boards should exhibit stronger persistence and smaller forecast errors:
+
+- **Hypothesis 2 (Earnings Persistence)**: Higher prior board independence is associated with a steeper subsequent earnings persistence slope (higher **PS**) and smaller carry-forward forecast errors (lower **CFE**).
+
+\newpage
+
+# 2. Data and Methodology
+
+## 2.1 Data Sources, Treatment, and Sample Timing
+
+Our empirical sample integrates five WRDS databases covering FY2008–2023. The specific source columns used from each database are catalogued in Appendix Table A1. Below we outline the role and cleaning treatment of each database.
+
+### 2.1.1 BoardEx North America (Board Composition)
+
+BoardEx North America provides 654,588 director-year records (2008–2023) used to measure pre-fiscal-year board independence. We retain identified board members (`rowtype = 'Board Member'`) with non-missing board, director, and annual report dates, selecting the latest valid annual report snapshot per board and calendar year. Within each snapshot, directors are deduplicated and classified as independent-labelled when `rolename` explicitly contains "independent" while excluding negated forms such as "non-independent".
+
+### 2.1.2 Compustat Fundamentals Annual (Financial Controls and Outcomes)
+
+S&P Global Compustat North America Fundamentals Annual provides 191,084 USD-denominated firm-year records (2005–2024) used to construct pre-board control variables, earnings rates, and normal accrual benchmarks. We retain the latest fiscal-year filing per `gvkey`–`fyear`, flag and exclude conflicting multi-version filings, remove financial firms (SIC 6000–6999), and require consecutive fiscal years separated by 300–430 days for valid lagged opening assets. For accrual benchmark estimation, we additionally exclude regulated utilities (SIC 4900–4999), require unchanged fiscal year-end months (`fyr`) with 350–380 day intervals, winsorise all accrual inputs at the 1st and 99th percentiles per fiscal year, and require at least 20 firms per two-digit SIC–year cell.
+
+### 2.1.3 WRDS BoardEx–CRSP–Compustat Link and Chronological Alignment
+
+To prevent look-ahead bias, we link each BoardEx company to a unique Compustat `gvkey` using the WRDS Link Table (`preferred = 1`, `duplicate = 0`, `score = 1`), retaining unambiguous one-to-one board–firm matches per year. Each board snapshot is matched to the first nonfinancial fiscal year ($t$) starting strictly after the board snapshot date and within 500 days. Pre-board financial controls (log total assets, leverage, and prior ROA) are drawn from the latest valid accounts ending at least 180 days before the board snapshot date (Figure 1).
+
+### 2.1.4 CRSP Monthly Stock File and CCM Link History (Market Capitalisation)
+
+For the firm-size heterogeneity analysis, we obtain monthly equity prices and shares outstanding from the CRSP U.S. Monthly Stock File (Annual Update, CIZ) linked via the CRSP/Compustat Merged (CCM) link history (`linktype` LC/LU, `linkprim` P/C). We filter to ordinary common equity (`EQTY`, `COM`, `NS`), exclude ambiguous multi-`permco` links, and match each firm-year to the latest CRSP monthly date on or before the pre-board accounting close (within 35 days). Missing CRSP matches exclude a firm-year only from size tercile comparisons, not from full-sample or industry regressions.
+
+\newpage
+
+**Figure 1. Timing of board observation, control variables, and earnings outcomes**
+
+```{r fig-timeline, fig.height=1.35, fig.width=7}
+clock <- data.frame(
+  stage = factor(c("Prior controls", "Board snapshot", "Target year (t)", "Following year (t+1)"),
+                 levels = c("Prior controls", "Board snapshot", "Target year (t)", "Following year (t+1)")),
+  date = c("31 Dec 2019", "1 Sep 2020", "FY2021", "FY2022")
+)
+
+ggplot(clock, aes(x = stage, y = 1, group = 1)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2.6) +
+  geom_text(aes(label = date), vjust = -1.2, size = 3.8, family = "serif") +
+  scale_y_continuous(limits = c(0.5, 2.2)) +
+  theme_void(base_family = "serif") +
+  theme(axis.text.x = element_text(size = 10.5, family = "serif", margin = margin(t = 6)))
+```
+
+Requiring complete prior controls, consecutive earnings rates ($E_t$ and $E_{t+1}$), and both accrual benchmarks yields our common accounting sample of **26,031 firm-years across 3,569 companies** covering target fiscal years 2008–2023 (Table 1). Table 2 reports descriptive statistics for the key variables in this sample.
+
+**Table 1. Sample coverage across screening stages**
+
+```{r tbl-sample}
+kable(flow, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+\vspace{0.3cm}
+
+**Table 2. Descriptive statistics for the common accounting sample**
+
+```{r tbl-descriptives}
+kable(desc_table, digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+\newpage
+
+## 2.2 Variable Construction
+
+\begin{enumerate}[label=(\alph*), leftmargin=*, itemsep=5pt]
+\item \textbf{Board independence ($B$)}:
+  \begin{enumerate}[label=(\roman*), leftmargin=*, itemsep=2pt]
+  \item We compute the independent-labelled seat share $S$ as the ratio of independent-labelled directors to total board members in the latest annual report snapshot prior to fiscal year $t$.
+  \item We centre and scale $B = (S - 0.80)/0.10$, so each one-unit increase in $B$ represents a \textbf{10-percentage-point} higher independent seat share relative to an 80\% baseline.
+  \end{enumerate}
+
+\item \textbf{Market capitalisation (size groups only)}:
+  \begin{enumerate}[label=(\roman*), leftmargin=*, itemsep=2pt]
+  \item Across eligible common share classes of each unambiguously linked CRSP company (\texttt{permco}), we sum $|\text{MthPrc}| \times \text{ShrOut} / 1000$ in USD millions, requiring positive prices, positive shares, and price dates within 35 days of and no later than the monthly calendar date.
+  \item If any eligible share class lacks usable price or share data, the company-month market capitalisation is set to missing.
+  \item Within each target fiscal year, we assign firms into Small, Middle, and Large terciles before imposing complete outcome requirements.
+  \end{enumerate}
+
+\item \textbf{Accrual deviations (MJ and MJP)}:
+  \begin{enumerate}[label=(\roman*), leftmargin=*, itemsep=2pt]
+  \item Raw total accruals are scaled by opening total assets $O$: $T = (\text{ib} - \text{oancf})/O$. Because normal revenue growth and capital intensity generate non-opportunistic accruals, we estimate industry-year normal accrual benchmarks $\widehat{T}$ using OLS within every eligible two-digit SIC--year cell ($N \ge 20$, inputs winsorised at 1\%/99\% annually).
+  \item \textbf{MJ (Modified Jones benchmark)}: Following Dechow, Sloan and Sweeney (1995), we regress $T$ on $1/O$, revenue change $\Delta \text{revt}/O$, and net PP\&E $\text{ppent}/O$, and substitute cash-adjusted revenue change $(\Delta \text{revt} - \Delta \text{rect})/O$ during prediction.
+  \item \textbf{MJP (Performance-adjusted benchmark)}: Following Dechow, Ge and Schrand (2010), we add current profitability $\text{ib}/O$ to both estimation and prediction to avoid misclassifying high-profitability firms as abnormal, while noting that current income enters both $T$ and $\widehat{T}$.
+  \item Both measures are expressed as absolute deviations $100|T - \widehat{T}|$ in percentage points of opening assets.
+  \end{enumerate}
+
+\item \textbf{Earnings persistence (PS and CFE)}:
+  \begin{enumerate}[label=(\roman*), leftmargin=*, itemsep=2pt]
+  \item We define target-year and next-year earnings rates as $E_t = \text{ib}_t / O_t$ and $E_{t+1} = \text{ib}_{t+1} / O_{t+1}$, bounded to $[-1, 1]$ in the main models to prevent small opening-asset denominators from dominating OLS slopes.
+  \item \textbf{PS (Persistence slope change, $\delta$)} measures how a 10-percentage-point increase in prior board independence shifts the slope of $E_{t+1}$ on $E_t$.
+  \item \textbf{CFE (Carry-forward forecast error)} is the absolute year-over-year earnings change $100|E_{t+1} - E_t|$ in earnings-rate percentage points.
+  \end{enumerate}
+\end{enumerate}
+
+\newpage
+
+## 2.3 Empirical Strategy
+
+### 2.3.1 Model Justification and Regression Specifications
+
+Our empirical specifications follow standard accounting research designs for evaluating multidimensional earnings quality. For accrual deviations (**MJ** and **MJP**), Dechow, Sloan and Sweeney (1995) and Dechow, Ge and Schrand (2010) establish that cross-sectional accrual benchmarks must be paired with firm-fundamental controls (size, leverage, and prior profitability) alongside industry and year fixed effects to reduce correlated omitted-variable bias. For earnings persistence, Sloan (1996) and Dechow and Dichev (2002) model persistence via the autoregressive relation of next-year earnings $E_{i,t+1}$ on current earnings $E_{it}$; interacting $E_{it}$ with prior board independence $B_i$ directly tests whether governance shifts the persistence slope, while regressing carry-forward error (**CFE**) on $B_i$ evaluates investor forecastability (Dechow, Ge and Schrand, 2010).
+
+Accordingly, we estimate two linear OLS specifications. First, for level outcomes $Y_{it} \in \{\text{MJ}_{it},\, \text{MJP}_{it},\, \text{CFE}_{it}\}$:
+
+$$Y_{it} = \alpha + \beta B_i + X_i'\theta + \lambda_j + \tau_t + \varepsilon_{it}$$
+
+Second, for the earnings persistence slope change (**PS**):
+
+$$E_{i,t+1} = \alpha + \rho E_{it} + \gamma B_i + \delta (E_{it} B_i) + X_i'\theta + \lambda_j + \tau_t + \varepsilon_{it}$$
+
+The variables in both models are defined as follows:
+
+\begin{enumerate}[label=(\alph*), leftmargin=*, itemsep=2pt]
+\item $Y_{it}$ is the target-year earnings-quality outcome for firm $i$ in fiscal year $t$ (MJ, MJP, or CFE, all in percentage points); $E_{it}$ and $E_{i,t+1}$ are target-year and following-year earnings rates scaled by opening assets.
+\item $B_i = (S_i - 0.80)/0.10$ is the scaled pre-fiscal-year independent seat share; $\beta$ captures the adjusted level difference per 10-percentage-point increase in independent seats.
+\item $\rho$ is the baseline earnings persistence slope at 80\% board independence ($B_i = 0$); $\gamma$ is the direct level shift in $E_{i,t+1}$; and $\delta$ (reported as \textbf{PS}) is the interaction coefficient measuring the change in persistence slope per 10-percentage-point increase in independent seats.
+\item $X_i$ is the vector of pre-board firm controls---log total assets ($\ln\text{at}$), leverage ($(\text{dlc}+\text{dltt})/\text{at}$), and prior return on assets ($\text{ib}/\text{at}$)---with coefficient vector $\theta$.
+\item $\lambda_j$ denotes two-digit SIC industry fixed effects, $\tau_t$ denotes target fiscal-year fixed effects, and $\varepsilon_{it}$ is the regression error term.
+\end{enumerate}
+
+### 2.3.2 Estimation Treatment and Inference Design
+
+For each outcome, we first report unadjusted regressions omitting $X_i$, $\lambda_j$, and $\tau_t$, followed by the fully adjusted specification above. In the main persistence models, $E_{it}$ and $E_{i,t+1}$ are bounded to $[-1, 1]$ so extreme small-denominator firms do not distort OLS estimates; Section 4.3 explicitly tests sensitivity to leaving original rates unbounded. Because the pooled FY2008–2023 panel contains repeated observations of the same firms over time, we report pooled OLS point estimates for full-sample magnitudes and reserve conventional 95% confidence intervals for **FY2023**, the latest single-year cross-section (2,132 firms, one observation per firm).
+
+\newpage
+
+# 3. Faithful Representation
+
+This section tests **Hypothesis 1**, examining whether higher prior board independence is associated with smaller subsequent accrual deviations (**MJ** and **MJP**). Section 3.1 presents the main pooled and FY2023 cross-sectional estimates; Section 3.2 checks consistency across CRSP market-capitalisation terciles and six industry groups; and Section 3.3 evaluates whether annual within-firm changes in board independence move together with changes in accrual deviations.
+
+## 3.1 Main Results: Pooled and FY2023 Estimates
+
+Across the 26,031 common firm-years, higher board independence is associated with smaller absolute accrual deviations under both benchmarks (Figure 2 and Table 3). Without controls, a 10-percentage-point higher independent share corresponds to deviations smaller by 1.000 percentage points of opening assets under MJ and 0.557 points under MJP. Adding firm size, leverage, prior profitability, industry, and year controls attenuates both estimates—confirming that larger, more mature firms tend to have both more independent boards and smoother accruals—yet both coefficients remain clearly negative at **$-0.769$** (MJ) and **$-0.305$** (MJP).
+
+**Figure 2. Board coefficients for accrual deviations before and after controls**
+
+```{r fig-accrual-main, fig.height=2.6}
+pooled %>%
+  mutate(Model = factor(Model, levels = c("Unadjusted", "Adjusted"))) %>%
+  select(Model, MJ, MJP) %>%
+  pivot_longer(c(MJ, MJP), names_to = "Benchmark", values_to = "Estimate") %>%
+  ggplot(aes(x = Benchmark, y = Estimate, fill = Model)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  labs(x = "Accrual benchmark", y = "Opening-asset points\nper +10pp board share")
+```
+
+**Table 3. Pooled OLS estimates and FY2023 95% confidence intervals (MJ and MJP)**
+
+*Panel A: Pooled OLS estimates (FY2008–2023)*
+
+```{r tbl-accrual-main-a}
+pooled %>%
+  select(Model, Rows, Firms, MJ, MJP) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+*Panel B: FY2023 single-year cross-section (95% confidence intervals)*
+
+```{r tbl-accrual-main-b}
+last_year %>%
+  filter(Measure %in% c("MJ", "MJP")) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+In the FY2023 single-year cross-section (2,132 firms), the performance-adjusted benchmark MJP is statistically below zero ($-0.754$, 95% CI $[-1.276, -0.231]$). MJ carries the same negative sign ($-0.555$) but with a wider interval spanning zero ($[-1.470, 0.359]$), reflecting greater dispersion when current profitability is excluded from the accrual benchmark.
+
+\newpage
+
+## 3.2 Heterogeneity Across Market Capitalisation and Industry
+
+To verify that the pooled negative association is not driven solely by large companies or a dominant sector such as manufacturing (14,800 firm-years), we re-estimate the adjusted model separately across pre-board CRSP market-capitalisation terciles (24,090 firm-years with usable CRSP market cap) and six broad industry groups (Figure 3 and Table 4).
+
+**Figure 3. Adjusted accrual coefficients by prior firm size and industry**
+
+```{r fig-accrual-subgroups, fig.height=3.4}
+classes %>%
+  mutate(Group = fct_rev(factor(Group, levels = Group))) %>%
+  select(Group, MJ, MJP) %>%
+  pivot_longer(c(MJ, MJP), names_to = "Benchmark", values_to = "Estimate") %>%
+  ggplot(aes(x = Group, y = Estimate, fill = Benchmark)) +
+  geom_col(position = "dodge", width = 0.65) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  coord_flip() +
+  labs(x = NULL, y = "Opening-asset points per +10pp board share")
+```
+
+Both MJ and MJP are negative in **all three size groups** and **five of six industries**, confirming that the pooled negative association is broad-based rather than an artefact of a single segment.
+
+\newpage
+
+**Table 4. Subgroup accrual estimates and FY2023 direct slope contrasts**
+
+*Panel A: Adjusted subgroup estimates (FY2008–2023)*
+
+```{r tbl-accrual-subgroups-a}
+classes %>%
+  select(Group, Rows, Firms, MJ, MJP) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+\vspace{0.3cm}
+
+*Panel B: FY2023 direct slope contrasts (95% confidence intervals)*
+
+```{r tbl-accrual-subgroups-b}
+kable(contrasts, digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+Two heterogeneity patterns stand out from Table 4:
+
+1. **FY2023 size contrast**: Among 1,356 small and large firms classified using CRSP market capitalisation, the MJP board slope is **1.653 points higher** in large firms than in small firms (nominal 95% interval: $[0.160, 3.145]$). The MJ contrast is 1.641 points, with an interval spanning zero ($[-1.083, 4.366]$).
+2. **Sector exception**: Transport, communications, and utilities is the sole industry with positive point estimates ($+0.771$ for MJ, $+0.428$ for MJP), likely reflecting distinct capital-intensive and regulated accrual dynamics (though the FY2023 contrast against manufacturing spans zero for both benchmarks).
+
+\newpage
+
+## 3.3 Within-Firm Check: Levels vs. Consecutive Changes
+
+Cross-sectional comparisons cannot rule out that better-governed firms simply attract more independent directors while already maintaining cleaner accounts. Using 21,955 adjacent-year pairs across 3,120 firms (10,978 pairs with a year-to-year board change), we test whether annual changes in board independence move together with annual changes in accrual deviations (Figure 4 and Table 5).
+
+**Figure 4. Accrual deviations: current levels vs. consecutive changes**
+
+```{r fig-changes, fig.height=3.0}
+changes %>%
+  mutate(Model = factor(Model, levels = c("Current levels", "Consecutive changes"))) %>%
+  select(Model, MJ, MJP) %>%
+  pivot_longer(c(MJ, MJP), names_to = "Benchmark", values_to = "Estimate") %>%
+  ggplot(aes(x = Benchmark, y = Estimate, fill = Model)) +
+  geom_col(position = "dodge", width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  labs(x = "Accrual benchmark", y = "Opening-asset points\nper +10pp board share")
+```
+
+**Table 5. Current levels vs. consecutive changes on identical target years**
+
+```{r tbl-changes}
+kable(changes, digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+In levels on this matched sample, both benchmarks are negative ($-0.840$ for MJ; $-0.291$ for MJP). In consecutive changes, however, the two benchmarks diverge: MJP remains negative ($-0.327$), whereas MJ flips slightly positive ($+0.026$). Taken together, **Hypothesis 1 receives consistent cross-sectional support**, but the divergence in within-firm changes prevents attributing this pattern to a direct causal effect of appointing additional independent directors.
+
+\newpage
+
+# 4. Earnings Persistence
+
+This section tests **Hypothesis 2**, evaluating whether firms with more independent boards report earnings that persist more strongly into the following year (**PS**, $\delta$) and produce smaller carry-forward forecast errors (**CFE**). Section 4.1 contrasts raw descriptive trends with controlled regressions; Section 4.2 examines heterogeneity across firm size and industry; and Section 4.3 tests sensitivity to unbounded extreme earnings rates.
+
+## 4.1 Descriptive Trends vs. Controlled Regressions
+
+Raw descriptive trends initially appear favourable. Across 2009–2023, firms with 85% or more independent directors record a lower mean carry-forward forecast error (CFE) than firms below 70% in **14 of 15 comparable years** (Figure 5; in FY2023, 9.22 vs. 11.31 earnings-rate points).
+
+**Figure 5. Mean carry-forward error (CFE) by prior board independence band**
+
+```{r fig-bands, fig.height=2.6}
+bands %>%
+  filter(report_fy > 0, !is.na(mean_cfe_pp)) %>%
+  mutate(Band = factor(board_band, levels = c("low", "middle", "high"),
+                       labels = c("Below 70%", "70% to below 85%", "85% or more"))) %>%
+  ggplot(aes(x = report_fy, y = mean_cfe_pp, color = Band, linetype = Band)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.8) +
+  labs(x = "Target fiscal year", y = "Carry-forward error\n(earnings-rate points)",
+       color = "Independent share", linetype = "Independent share") +
+  theme(legend.position = "top")
+```
+
+**Table 6. Pooled OLS estimates and FY2023 95% confidence intervals (PS and CFE)**
+
+*Panel A: Pooled OLS estimates (FY2008–2023)*
+
+```{r tbl-persistence-main-a}
+pooled %>%
+  select(Model, Rows, Firms, `PS (slope change)` = PS, `CFE (error, pp)` = CFE) %>%
+  kable(digits = 4, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+*Panel B: FY2023 single-year cross-section (95% confidence intervals)*
+
+```{r tbl-persistence-main-b}
+last_year %>%
+  filter(Measure %in% c("PS", "CFE")) %>%
+  mutate(Measure = recode(Measure, PS = "PS (slope change)", CFE = "CFE (error, pp)")) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+Once firm fundamentals, industry, and year controls are added, however, this favourable pattern disappears (Table 6). The CFE board coefficient reverses from **$-0.201$** (unadjusted) to **$+0.302$** earnings-rate points (adjusted), indicating that the raw gap in Figure 5 largely reflects a firm-size and stability effect—larger, less volatile companies naturally have both higher board independence and smaller year-to-year earnings swings. Similarly, the adjusted persistence slope change **PS** ($\delta$) is slightly negative (**$-0.0229$**), meaning a 10-percentage-point higher independent share is associated with a marginally flatter persistence slope rather than stronger persistence. In FY2023, both 95% intervals cross zero ($[-0.039, 0.001]$ for PS; $[-0.325, 0.764]$ for CFE).
+
+\newpage
+
+## 4.2 Heterogeneity Across Market Capitalisation and Industry
+
+To check whether the pooled persistence results hide consistent patterns within specific firm sizes or sectors, Figure 6 and Table 7 report the adjusted PS (persistence slope change $\delta$) and CFE coefficients separately across pre-board CRSP market-capitalisation terciles and six industry groups.
+
+**Figure 6. Adjusted persistence slope change (PS) and carry-forward error (CFE) by size and industry**
+
+```{r fig-persistence-subgroups, fig.height=3.0}
+classes %>%
+  mutate(Group = fct_rev(factor(Group, levels = Group))) %>%
+  select(Group, `PS: Slope change` = PS, `CFE: Carry-forward error (pp)` = CFE) %>%
+  pivot_longer(-Group, names_to = "Measure", values_to = "Estimate") %>%
+  ggplot(aes(x = Group, y = Estimate, fill = Measure)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  coord_flip() +
+  facet_wrap(~ Measure, scales = "free_x") +
+  labs(x = NULL, y = "Adjusted coefficient per +10pp board share")
+```
+
+**Table 7. Subgroup persistence slope change (PS) and carry-forward error (CFE) estimates**
+
+```{r tbl-persistence-subgroups}
+classes %>%
+  select(Group, Rows, Firms, `PS (slope change)` = PS, `CFE (error, pp)` = CFE) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+Across all three CRSP size groups, the adjusted PS point estimates are negative (from $-0.030$ to $-0.011$). The adjusted CFE point estimates are positive: $+0.686$ points in small firms, $+0.242$ in middle-sized firms, and $+0.017$ in large firms. Across industries, the signs split cleanly: resources/construction, manufacturing, and transport/communications/utilities show negative PS and positive CFE, whereas trade, services, and the small residual "Other" group show the opposite signs. Unlike the accrual deviations in Section 3, earnings persistence shows no consistent direction across industries.
+
+\newpage
+
+## 4.3 Sensitivity to Extreme Earnings Rates
+
+Because small opening asset bases can generate extreme earnings rates, our main models bound $E_t$ and $E_{t+1}$ to $[-1, 1]$. To test whether this treatment drives our results, Figure 7 and Table 8 re-estimate the exact same adjusted regressions using unbounded original earnings rates.
+
+**Figure 7. Persistence slope change (PS) and carry-forward error (CFE): bounded vs. original rates**
+
+```{r fig-tails, fig.height=3.0}
+tails %>%
+  select(Rates, `PS: Slope change` = PS, `CFE: Carry-forward error` = CFE) %>%
+  pivot_longer(-Rates, names_to = "Measure", values_to = "Estimate") %>%
+  ggplot(aes(x = Rates, y = Estimate, fill = Rates)) +
+  geom_col(width = 0.55, show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  facet_wrap(~ Measure, scales = "free_y") +
+  labs(x = "Earnings rate treatment", y = "Difference per +10pp board share")
+```
+
+**Table 8. Adjusted board coefficients under bounded and original earnings rates**
+
+```{r tbl-tails}
+tails %>%
+  select(Rates, Rows, Firms, `PS (slope change)` = PS, `CFE (error, pp)` = CFE) %>%
+  kable(digits = 4, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+Both coefficients completely flip sign when extreme rates are left unbounded: PS shifts from **$-0.0229$ to $+0.0806$**, and CFE shifts from **$+0.3017$ to $-0.3715$**. This sensitivity demonstrates that the board–persistence relationship is heavily driven by tail observations rather than a stable structural link. Consequently, **Hypothesis 2 is not supported**: a higher share of independent directors does not provide a reliable basis for expecting more persistent or more easily forecastable earnings.
+
+\newpage
+
+# 5. Limitations and Further Research
+
+Four limitations should be considered when interpreting these findings:
+
+1. **Observational association, not causation**: Board composition is chosen endogenously. Firms with stronger underlying governance cultures or steadier operations may simultaneously maintain higher independent director shares and smoother accruals. Our cross-sectional and consecutive-change designs document empirical associations rather than the causal effect of appointing an additional independent director.
+2. **Accrual proxy noise**: Neither MJ nor MJP directly identifies accounting misstatements. Legitimate shifts in customer payment terms or working-capital policy can widen accrual deviations even when financial statements are completely accurate. Conversely, including current profitability in MJP reduces misclassification of high-growth firms (lowering mean deviation from 20.11 to 11.30 points; Appendix Figure A1) but may also absorb genuine earnings management embedded in reported income.
+3. **Formal independence vs. director quality**: BoardEx role labels capture formal independence rather than director financial expertise, audit-committee leadership, board attendance, or informal oversight effectiveness. As Agrawal and Chadha (2005) highlight, financial expertise may matter more than independence labels alone.
+4. **Statistical inference across pooled panels**: Because firm-years repeat across 2008–2023, conventional OLS intervals are restricted to the FY2023 cross-section rather than firm-clustered panel tests across all 16 years.
+
+Future research can extend this work by pairing quasi-natural governance shocks or firm fixed-effects models with direct reporting-failure outcomes from Audit Analytics (financial restatements and SOX 404 internal control material weaknesses), and by separating independent directors with accounting or financial expertise from general independent seats.
+
+# 6. Conclusion and Investor Implications
+
+Using 26,031 firm-years from 3,569 companies, this report evaluated whether higher board independence is associated with higher-quality earnings in the next full fiscal year across two investor-relevant dimensions.
+
+On **faithful representation (Hypothesis 1)**, firms with a larger share of independent directors consistently exhibit smaller absolute accrual deviations under both the Modified Jones (MJ: $-0.769$ points) and performance-adjusted (MJP: $-0.305$ points) benchmarks, holding across all three CRSP-based size terciles and five of six industries. In the FY2023 size contrast, MJP is more negative among small firms than large firms, but the MJ contrast interval includes zero. However, because MJ and MJP diverge in within-firm consecutive changes, these results point to a cross-sectional association rather than a proven causal effect. On **earnings persistence (Hypothesis 2)**, apparent forecast-accuracy advantages vanish once firm fundamentals are controlled for, and both PS and CFE reverse sign depending on extreme-value treatment.
+
+For an **outside equity investor**, the takeaway is practical and clear: a high proportion of independent directors is not, on its own, a shortcut to assuming that current earnings will persist or extrapolate cleanly into next year. Instead, as verified in Appendix Section A.2, unusually large peer-relative accrual deviations (the highest quartile, Q4) consistently flag firms with the weakest earnings persistence and largest carry-forward forecast errors. Investors evaluating earnings sustainability should therefore examine extreme accrual deviations directly rather than relying on headline board independence alone.
+
+\newpage
+
+# References
+
+- Agrawal, A., & Chadha, S. (2005). Corporate governance and accounting scandals. *Journal of Law and Economics*, 48(2), 371–406.
+- Dechow, P. M., & Dichev, I. D. (2002). The quality of accruals and earnings: The role of accrual estimation errors. *The Accounting Review*, 77(Supplement), 35–59.
+- Dechow, P., Ge, W., & Schrand, C. (2010). Understanding earnings quality: A review of the proxies, their determinants and their consequences. *Journal of Accounting and Economics*, 50(2–3), 344–401.
+- Dechow, P. M., Sloan, R. G., & Sweeney, A. P. (1995). Detecting earnings management. *The Accounting Review*, 70(2), 193–225.
+- Donelson, D. C., McInnis, J., & Mergenthaler, R. D. (2016). The effect of governance reforms on financial reporting fraud. *Journal of Law, Finance, and Accounting*, 1(2), 235–274.
+- FASB (2018). *Statement of Financial Accounting Concepts No. 8: Conceptual Framework for Financial Reporting*, Chapter 3, paras. QC5, QC12–QC15.
+- Schipper, K., & Vincent, L. (2003). Earnings quality. *Accounting Horizons*, 17(Supplement), 97–110.
+- Sloan, R. G. (1996). Do stock prices fully reflect information in accruals and cash flows about future earnings? *The Accounting Review*, 71(3), 289–315.
+- Wharton Research Data Services (2026). *CRSP U.S. Monthly Stock File, Annual Update (CIZ), and CRSP/Compustat Merged link history*. WRDS query 11970250 (stock file), accessed 29 November 2026.
+
+\newpage
+
+# Appendix
+
+## A.1 Database Source Fields
+
+**Table A1. WRDS source columns used in the analysis**
+
+```{r tbl-fields}
+fields <- data.frame(
+  Purpose = c("Board membership and date", "Independence label", "Company linkage",
+              "Fiscal identifiers", "Earnings, assets, and cash flow",
+              "Revenue, receivables, and PP&E", "Debt and industry", "Market capitalisation", "Historical stock link"),
+  Source = c("BoardEx North America", "BoardEx North America", "WRDS Link Table",
+             "Compustat", "Compustat", "Compustat", "Compustat", "CRSP Monthly (CIZ)", "CRSP / Compustat Merged"),
+  Columns = c("boardid, directorid, annualreportdate, rowtype",
+              "rolename",
+              "companyid, gvkey, preferred, duplicate, score",
+              "gvkey, fyear, datadate, fyr, curcd",
+              "ib, at, oancf",
+              "revt, rect, ppent (sale for eligibility gate)",
+              "dlc, dltt, sich",
+              "PERMNO, PERMCO, MthCalDt, MthPrcDt, MthPrc, ShrOut; SecurityType, SecuritySubType, ShareType",
+              "gvkey, lpermco, linkdt, linkenddt, linktype, linkprim")
+)
+kable(fields, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+\newpage
+
+## A.2 Accrual Benchmark Validation
+
+To validate our accrual proxies independently of board composition, Figure A1 compares mean MJ and MJP deviations across the 26,031 common firm-years (2008–2023). Across the full sample, mean deviation is 20.11 percentage points under MJ versus 11.30 under MJP—an 8.81-point gap that peaks in FY2014 (40.60 vs. 17.05) and remains positive in all 16 years because adding current profitability absorbs substantial operating variation.
+
+**Figure A1. Mean absolute accrual deviation on identical firm-years (MJ vs. MJP)**
+
+```{r fig-annual-c, fig.height=2.9}
+annual %>%
+  filter(report_fy > 0) %>%
+  select(report_fy, MJ = mean_mj_pp, MJP = mean_mjp_pp) %>%
+  pivot_longer(c(MJ, MJP), names_to = "Benchmark", values_to = "Deviation") %>%
+  ggplot(aes(x = report_fy, y = Deviation, color = Benchmark, linetype = Benchmark)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.8) +
+  labs(x = "Target fiscal year", y = "Percentage points of opening assets") +
+  theme(legend.position = "top")
+```
+
+Next, we rank firms into quartiles within each eligible industry-year (22,635 firm-years across 299 cells; Q1 closest to benchmark, Q4 furthest away) to check whether extreme accrual deviations actually flag harder-to-extrapolate earnings (Figures A2–A3 and Tables A2–A3).
+
+\newpage
+
+**Figure A2. Carry-forward errors (CFE) by MJ deviation quartile**
+
+```{r fig-q-mj, fig.height=2.6}
+quartiles %>%
+  filter(benchmark == "MJ") %>%
+  select(quartile, Mean = mean_cfe_pp, Median = median_cfe_pp) %>%
+  pivot_longer(c(Mean, Median), names_to = "Statistic", values_to = "Error") %>%
+  ggplot(aes(x = factor(quartile), y = Error, fill = Statistic)) +
+  geom_col(position = "dodge", width = 0.65) +
+  scale_y_continuous(limits = c(0, 15)) +
+  labs(x = "MJ deviation quartile (Q4 = highest)", y = "Earnings-rate points")
+```
+
+**Table A2. Within-quartile persistence slopes ($\rho$) by MJ quartile**
+
+```{r tbl-q-mj}
+quartiles %>%
+  filter(benchmark == "MJ") %>%
+  select(Quartile = quartile, Rows = n_firm_years, Firms = n_companies,
+         `Bounded slope` = bounded_persistence_slope, `Original slope` = raw_persistence_slope) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+\newpage
+
+**Figure A3. Carry-forward errors (CFE) by MJP deviation quartile**
+
+```{r fig-q-mjp, fig.height=2.6}
+quartiles %>%
+  filter(benchmark == "MJP") %>%
+  select(quartile, Mean = mean_cfe_pp, Median = median_cfe_pp) %>%
+  pivot_longer(c(Mean, Median), names_to = "Statistic", values_to = "Error") %>%
+  ggplot(aes(x = factor(quartile), y = Error, fill = Statistic)) +
+  geom_col(position = "dodge", width = 0.65) +
+  scale_y_continuous(limits = c(0, 15)) +
+  labs(x = "MJP deviation quartile (Q4 = highest)", y = "Earnings-rate points")
+```
+
+**Table A3. Within-quartile persistence slopes ($\rho$) by MJP quartile**
+
+```{r tbl-q-mjp}
+quartiles %>%
+  filter(benchmark == "MJP") %>%
+  select(Quartile = quartile, Rows = n_firm_years, Firms = n_companies,
+         `Bounded slope` = bounded_persistence_slope, `Original slope` = raw_persistence_slope) %>%
+  kable(digits = 3, booktabs = TRUE, linesep = "", row.names = FALSE)
+```
+
+Under both benchmarks, the highest-deviation group (**Q4**) consistently exhibits the largest carry-forward forecast error (median 5.15 points under MJ and 5.70 under MJP) and the weakest persistence slope ($\rho = 0.655$ bounded / $0.168$ original under MJ; $0.720$ / $0.229$ under MJP). While progression across Q1–Q3 is not strictly monotonic, extreme peer-relative accrual deviations reliably identify firms whose current earnings are hardest for outside investors to extrapolate.
